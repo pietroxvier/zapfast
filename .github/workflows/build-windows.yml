@@ -1,0 +1,40 @@
+name: build-windows
+
+# Manual Windows build of the fork, so the binary can be downloaded as an
+# artifact without a local Rust/MSVC toolchain. Mirrors the pinned toolchain
+# in rust-toolchain.toml; a cold build is slow, hence the long timeout.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-windows.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: build-windows-v1
+      - name: Build release
+        run: cargo build --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zapfast-windows
+          path: target/release/zapfast.exe
+          if-no-files-found: error
