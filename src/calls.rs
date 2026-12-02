@@ -2005,7 +2005,10 @@ impl Call {
         let (output, output_tx) = AudioOutput::spawn(speaker.clone(), &far_end);
 
         let voip = client.voip();
-        let builder = voip.call(&peer).audio(mic_rx, output_tx);
+        // Negotiate standard Opus rather than MLOW: the MLOW decoder drops the peer's 10 ms frames
+        // (`mlow_off_point_dropped`), which silences the first moments of every talkspurt (#1098).
+        // Opus carries any frame duration and libopus decodes all of them.
+        let builder = voip.call(&peer).audio_opus(mic_rx, output_tx);
         let placed = match &pipe {
             Some((pipeline, _)) => {
                 builder
@@ -2668,7 +2671,9 @@ impl Call {
         // From here the library owns the answer: if it fails, its own guard ends the call with the
         // peer, so there is no offer left for [`Call::abandon`] to refuse.
         self.incoming = None;
-        let builder = voip.accept(&incoming).audio(mic_rx, output_tx);
+        // Answering on standard Opus for the same reason the outgoing call asks for it: it tells the
+        // peer we do not run MLOW, so it stops sending the 10 ms frames this decoder drops.
+        let builder = voip.accept(&incoming).audio_opus(mic_rx, output_tx);
         let accepted = match &pipe {
             Some((pipeline, _)) => {
                 builder
