@@ -89,14 +89,17 @@ impl CallRuntime {
         let Some(handle) = self.call.handle() else {
             return;
         };
-        self.watching = true;
-        let (tx, events) = async_channel::bounded(64);
-        self.events = events;
-        // The handle's event queue has one reader, and this is it.
+        // Take the event queue before marking the call watched: if it was already taken, leave
+        // `watching` false so a later heartbeat can retry. Setting it first left a call that lost
+        // this race with no media events and no `Ended` for its whole life — stuck on screen.
         let Some(mut media) = handle.take_events() else {
             log::warn!("[CALL] the call's events were already taken");
             return;
         };
+        self.watching = true;
+        let (tx, events) = async_channel::bounded(64);
+        self.events = events;
+        // The handle's event queue has one reader, and this is it.
         tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -533,8 +536,11 @@ impl Worker {
             Some(runtime) => match runtime.call.decline(&client).await {
                 Ok(()) => Some(runtime.call.update()),
                 Err(error) => {
+                    // A failed decline leaves the call as it was; still push the current state
+                    // rather than returning with nothing, so the screen is not left on a ring the
+                    // backend is no longer holding.
                     log::error!("[CALL] could not decline the call: {error}");
-                    return;
+                    Some(runtime.call.update())
                 }
             },
             None => None,

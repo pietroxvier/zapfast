@@ -63,6 +63,11 @@ const STALLED: Duration = Duration::from_millis(500);
 /// its own; it is well under the [`STALLED`] window so a real stall is still caught on time,
 /// and a frame that arrives after an idle gap waits at most this long.
 const SINK_POLL: Duration = Duration::from_millis(20);
+/// How long a microphone/speaker thread is given to stop after the call ends before it is left to
+/// finish on its own. A healthy thread stops within a second or two of the stop flag; a driver
+/// wedged inside a blocking device call never does, and joining it forever is a teardown that never
+/// finishes — so the join is bounded and the thread is detached past this, the way a stuck camera is.
+const DEVICE_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a stream that has not played a single sample is given to start playing one.
 ///
 /// A sink that has never moved is not a sink that stopped: a suspended device, a Bluetooth headset
@@ -895,13 +900,32 @@ impl MicReader {
     }
 }
 
+/// Joins an audio worker thread, but gives up after [`DEVICE_JOIN_TIMEOUT`].
+///
+/// A wedged device driver can block a read or a play forever; joining it without a limit is a
+/// teardown that never finishes and a worker thread stuck for good. Past the limit the handle is
+/// dropped and the thread is left to finish on its own — bounded and detached.
+fn join_bounded(thread: std::thread::JoinHandle<()>) {
+    let deadline = Instant::now() + DEVICE_JOIN_TIMEOUT;
+    while !thread.is_finished() {
+        if Instant::now() >= deadline {
+            log::warn!(
+                "[CALL] an audio thread did not stop in {DEVICE_JOIN_TIMEOUT:?}; leaving it to finish on its own"
+            );
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let _ = thread.join();
+}
+
 impl Drop for MicReader {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         // The thread owns the only sender. If it is parked waiting for room, the reader waking on
         // its stop flag ends it; nothing here can close the channel from this side.
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            join_bounded(thread);
         }
     }
 }
@@ -1344,7 +1368,7 @@ impl Drop for SpkWriter {
         // Closing the channel wakes a writer parked in `recv_blocking`.
         self.frames.close();
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            join_bounded(thread);
         }
     }
 }
@@ -1714,6 +1738,66 @@ pub(crate) mod fake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mic_dynamics_lifts_a_quiet_frame_and_gates_silence() {
+        let mut dynamics = MicDynamics::new();
+
+        // A quiet but present tone is amplified toward the target level.
+        let quiet: Vec<f32> = (0..FRAME_SAMPLES)
+            .map(|i| (i as f32 * 0.05).sin() * 0.02)
+            .collect();
+        let mut frame = quiet;
+        dynamics.process(&mut frame);
+        let peak = frame.iter().fold(0.0_f32, |peak, s| peak.max(s.abs()));
+        assert!(peak > 0.02, "a quiet frame is amplified, peak {peak}");
+
+        // Digital silence is gated down, never amplified into noise.
+        let mut silent = vec![0.0_f32; FRAME_SAMPLES];
+        for _ in 0..4 {
+            dynamics.process(&mut silent);
+        }
+        let peak = silent.iter().fold(0.0_f32, |peak, s| peak.max(s.abs()));
+        assert!(peak < 1e-6, "silence stays silent, peak {peak}");
+    }
+
+    #[test]
+    fn mic_dynamics_never_exceeds_full_scale() {
+        let mut dynamics = MicDynamics::new();
+        let loud: Vec<f32> = (0..FRAME_SAMPLES)
+            .map(|i| (i as f32 * 0.2).sin() * 0.9)
+            .collect();
+        let mut frame = loud;
+        for _ in 0..8 {
+            dynamics.process(&mut frame);
+        }
+        assert!(
+            frame.iter().all(|s| s.abs() <= 1.0),
+            "the AGC output is clamped to [-1, 1]"
+        );
+    }
+
+    #[test]
+    fn resampling_rejects_high_frequencies_when_downsampling() {
+        // A tone above the 8 kHz Nyquist of the 16 kHz call rate must be attenuated by the
+        // anti-alias filter, not folded back as aliasing at full strength.
+        let rate = 48_000;
+        let high: Vec<f32> = (0..rate)
+            .map(|i| (i as f32 * 12_000.0 * std::f32::consts::TAU / rate as f32).sin())
+            .collect();
+        let low: Vec<f32> = (0..rate)
+            .map(|i| (i as f32 * 1_000.0 * std::f32::consts::TAU / rate as f32).sin())
+            .collect();
+        let high_out = resample(&high, rate, RATE);
+        let low_out = resample(&low, rate, RATE);
+        let peak = |v: &[f32]| v.iter().fold(0.0_f32, |p, s| p.max(s.abs()));
+        assert!(
+            peak(&high_out) < peak(&low_out),
+            "the 12 kHz tone is attenuated relative to the 1 kHz tone ({} vs {})",
+            peak(&high_out),
+            peak(&low_out)
+        );
+    }
 
     #[test]
     fn mono_mixes_every_channel_in() {

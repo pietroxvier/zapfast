@@ -56,6 +56,9 @@ const VIDEO_TS_STRIDE: u32 = 90_000 / VIDEO_FPS;
 /// How long a call may ring here with no word of how it ended. WhatsApp stops ringing an
 /// unanswered call well within this, so a call still ringing past it lost its ending.
 pub const RING_LIMIT: Duration = Duration::from_secs(120);
+/// How long a hangup waits for the library to tell the peer the call ended before giving up and
+/// ending it locally. A wedged terminate must not hang the worker's call teardown for good.
+const TERMINATE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How often the decoder, while it waits for the peer's first keyframe, asks for one again.
 const FIRST_KEYFRAME_RETRY: std::time::Duration = std::time::Duration::from_secs(1);
 /// After a frame failed to reach the engine, how long before another keyframe is tried.
@@ -498,8 +501,12 @@ async fn missing_audio_device_off_thread(
     })
     .await
     // A panicked check is not a machine without devices: refusing the call over it would be a lie,
-    // so it is treated as "nothing missing" and the ordinary open path reports what it finds.
-    .unwrap_or(None)
+    // so it is treated as "nothing missing" and the ordinary open path reports what it finds. The
+    // panic is logged, though — swallowing it silently hid a real enumeration bug.
+    .unwrap_or_else(|error| {
+        log::warn!("[CALL] the audio-device check panicked; treating it as nothing missing: {error}");
+        None
+    })
 }
 
 /// Whether a requested video path really came up.
@@ -2751,11 +2758,16 @@ impl Call {
     pub async fn hangup(&mut self, client: Option<&Arc<Client>>) -> CallUpdate {
         if let Some(handle) = self.handle.clone() {
             log::info!("[CALL] ending call_id={}", handle.call_id());
-            let outcome = handle.terminate().await;
-            log::info!(
-                "[CALL] terminate outcome {outcome:?} peer_notified={}",
-                outcome.peer_notified()
-            );
+            match tokio::time::timeout(TERMINATE_TIMEOUT, handle.terminate()).await {
+                Ok(outcome) => log::info!(
+                    "[CALL] terminate outcome {outcome:?} peer_notified={}",
+                    outcome.peer_notified()
+                ),
+                Err(_) => log::warn!(
+                    "[CALL] terminate timed out; ending it locally call_id={}",
+                    handle.call_id()
+                ),
+            }
         } else if let Some((client, incoming)) = client.zip(self.incoming.clone()) {
             log::info!("[CALL] declining ringing call_id={}", self.call_id);
             let _ = client.voip().reject(&incoming).await;
@@ -2887,7 +2899,11 @@ impl Call {
                 self.cleanup();
                 Some(self.update())
             }
-            _ => None,
+            // A signaling action this build does not handle: logged, not silently dropped.
+            other => {
+                log::debug!("[CALL] unhandled call signaling action: {other:?}");
+                None
+            }
         }
     }
 
@@ -3123,7 +3139,12 @@ impl Call {
                 }
                 None
             }
-            _ => None,
+            // Any event this build does not know: logged rather than dropped, so a future or
+            // unexpected media event is visible instead of silently ignored.
+            other => {
+                log::debug!("[CALL] unhandled call media event: {other:?}");
+                None
+            }
         }
     }
 
@@ -3275,10 +3296,20 @@ impl Call {
         self.ended_by(outcome)
     }
 
-    /// Whether a call ringing here has rung longer than [`RING_LIMIT`]: the stanza that ended it
-    /// never arrived, lost to a dropped connection or a missed event, and it is over all the same.
+    /// Whether a call has waited longer than [`RING_LIMIT`] with no word of its end: the stanza
+    /// that ended it never arrived, lost to a dropped connection or a missed event, and it is over
+    /// all the same.
+    ///
+    /// Covers both directions. A call ringing here that is never answered, and an outgoing call
+    /// still in dialing/ringing that the peer never accepts, both hold the account's one call slot
+    /// for good if left alone — every later offer is refused as busy until ZapFast restarts. A call
+    /// that is already up (connecting/active) is excluded: it is making progress, not waiting.
     pub fn ring_lapsed(&self, now: std::time::Instant) -> bool {
-        self.phase == CallPhase::Incoming && now.saturating_duration_since(self.rang) > RING_LIMIT
+        let waiting = matches!(
+            self.phase,
+            CallPhase::Incoming | CallPhase::Dialing | CallPhase::Ringing
+        );
+        waiting && now.saturating_duration_since(self.rang) > RING_LIMIT
     }
 
     /// Puts a call's ring `ago` in the past, for tests of what a long ring does.
@@ -3289,18 +3320,21 @@ impl Call {
 
     /// Ends a call whose ring lapsed (see [`Call::ring_lapsed`]) as a missed call.
     ///
-    /// Left alone, it would hold the account's one call slot for good, and every later offer would
-    /// be refused as busy: the caller hears one ring and the call drops, until ZapFast restarts.
+    /// A call ringing here that nobody answered is `Missed`; an outgoing call the peer never
+    /// accepted is `NoAnswer`. Either way it is over, and left alone it would hold the account's one
+    /// call slot for good, so every later offer would be refused as busy.
     pub fn lapse_ring(&mut self) -> Option<CallUpdate> {
-        if self.phase != CallPhase::Incoming {
-            return None;
-        }
+        let outcome = match self.phase {
+            CallPhase::Incoming => CallOutcome::Missed,
+            CallPhase::Dialing | CallPhase::Ringing => CallOutcome::NoAnswer,
+            _ => return None,
+        };
         log::warn!(
             "[CALL] the ring lapsed with no word of its end call_id={}",
             self.call_id
         );
         self.phase = CallPhase::Failed;
-        self.outcome = Some(CallOutcome::Missed);
+        self.outcome = Some(outcome);
         self.cleanup();
         Some(self.update())
     }
@@ -5552,9 +5586,19 @@ mod tests {
             "an ended call does not end twice"
         );
 
-        // Only a call ringing here lapses: one we placed or one that is up runs as long as it runs.
+        // An outgoing call still waiting for an answer lapses too (P0 #4: it would otherwise hold
+        // the one call slot forever); a call that is already up runs as long as it runs.
         let placed = dialing();
-        assert!(!placed.ring_lapsed(placed.rang + RING_LIMIT * 10));
+        assert!(
+            placed.ring_lapsed(placed.rang + RING_LIMIT + Duration::from_secs(1)),
+            "an outgoing call never accepted lapses"
+        );
+        let mut up = dialing();
+        up.phase = CallPhase::Active;
+        assert!(
+            !up.ring_lapsed(up.rang + RING_LIMIT * 10),
+            "a call that is up is not a ring that lapsed"
+        );
     }
 
     #[test]
