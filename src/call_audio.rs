@@ -93,6 +93,43 @@ const MIC_SILENT: Duration = Duration::from_secs(1);
 /// How often the echo canceller says in the log how much echo it takes out.
 const ECHO_REPORT: Duration = Duration::from_secs(10);
 
+// --- Microphone dynamics (noise gate + automatic gain control) ---------------
+//
+// The browser's WebRTC voice path captures with `noiseSuppression` and
+// `autoGainControl` both on, and that is a large part of why it sounds even and
+// the far end always hears the speaker. The native capture here had only the
+// echo canceller, so the level the peer received drifted with how close the
+// speaker sat to the mic and the room's background noise rode along underneath.
+// These two stages put the missing half back, in the same order the platform
+// applies them: echo is removed first (the canceller runs upstream), then the
+// gate takes the noise floor down, then the gain is brought to a steady target.
+
+/// RMS level a frame is driven toward, linear (about -20 dBFS): a comfortable
+/// speech level that leaves headroom for peaks without clipping.
+const AGC_TARGET_RMS: f32 = 0.10;
+/// How far the gain may be pushed or cut, linear. The ceiling is a little over
+/// +12 dB so a quiet mic is lifted without amplifying the noise floor into
+/// audibility; the floor keeps a loud talker from being driven into the limiter.
+const AGC_MIN_GAIN: f32 = 0.25;
+const AGC_MAX_GAIN: f32 = 4.0;
+/// A frame whose RMS is below this multiple of the tracked noise floor is
+/// treated as silence and attenuated rather than amplified.
+const GATE_RATIO: f32 = 2.5;
+/// How much a gated frame is scaled down, linear: not to zero, so speech that
+/// reopens the gate does not start from a hard cut.
+const GATE_FLOOR: f32 = 0.10;
+/// Per-frame smoothing for the gain. A frame is 60 ms, so 0.2 settles in a few
+/// frames — fast enough to follow speech, slow enough not to pump on a syllable.
+const AGC_SMOOTH: f32 = 0.2;
+/// The noise floor is allowed to fall quickly (a quiet gap reveals it) but rise
+/// only slowly, so a single loud frame is never mistaken for the new floor.
+const NOISE_DOWN: f32 = 0.10;
+const NOISE_UP: f32 = 0.005;
+/// Bounds on the tracked noise floor, linear, so a digital-silence input cannot
+/// drive the gate threshold to zero and a noisy room cannot pin it high.
+const NOISE_MIN: f32 = 0.0005;
+const NOISE_MAX: f32 = 0.05;
+
 // ---------------------------------------------------------------------------
 // Conversion
 // ---------------------------------------------------------------------------
@@ -132,6 +169,66 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
         .collect()
 }
 
+/// RMS of one frame, linear.
+fn frame_rms(frame: &[f32]) -> f32 {
+    if frame.is_empty() {
+        return 0.0;
+    }
+    (frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32).sqrt()
+}
+
+/// A noise gate plus automatic gain control for the microphone, the native half
+/// of the browser's `noiseSuppression` + `autoGainControl`.
+///
+/// Runs on one 60 ms engine frame at a time, after the echo canceller. The gate
+/// tracks the room's noise floor and pulls frames below it down instead of
+/// lifting them; the gain then drives what is left toward [`AGC_TARGET_RMS`],
+/// adapting only while the gate is open so a silent gap never makes the next
+/// syllable start from a cranked-up gain.
+struct MicDynamics {
+    /// Smoothed noise-floor estimate, linear RMS.
+    noise_floor: f32,
+    /// Smoothed gain currently applied.
+    gain: f32,
+}
+
+impl MicDynamics {
+    fn new() -> Self {
+        Self {
+            noise_floor: NOISE_MIN,
+            gain: 1.0,
+        }
+    }
+
+    /// Applies the gate and gain to one frame, in place.
+    fn process(&mut self, frame: &mut [f32]) {
+        let level = frame_rms(frame);
+
+        // Track the noise floor: fall quickly toward a quieter frame, rise only slowly so a
+        // single loud frame is never taken for the new floor.
+        let coef = if level < self.noise_floor { NOISE_DOWN } else { NOISE_UP };
+        self.noise_floor = (self.noise_floor * (1.0 - coef) + level * coef)
+            .clamp(NOISE_MIN, NOISE_MAX);
+
+        if level < self.noise_floor * GATE_RATIO {
+            // Below the gate: attenuate toward the floor and leave the gain untouched, so it
+            // does not wind up during silence and pump when speech returns.
+            for sample in frame.iter_mut() {
+                *sample *= GATE_FLOOR;
+            }
+            return;
+        }
+
+        // Above the gate: drive the gain toward the target, clamped, and smooth it so level
+        // changes do not pump.
+        let desired = (AGC_TARGET_RMS / level.max(1e-6)).clamp(AGC_MIN_GAIN, AGC_MAX_GAIN);
+        self.gain += AGC_SMOOTH * (desired - self.gain);
+        for sample in frame.iter_mut() {
+            *sample = (*sample * self.gain).clamp(-1.0, 1.0);
+        }
+    }
+}
+
 /// Turns device audio into whole engine frames.
 ///
 /// A device delivers whatever it likes per read; the engine only ever wants 960 samples at 16 kHz,
@@ -145,6 +242,10 @@ struct Converter {
     canceller: Option<echo::Canceller>,
     /// Samples at [`RATE`] not yet a whole chunk for the canceller.
     raw: Vec<f32>,
+    /// Noise gate + automatic gain control applied to each frame after the canceller.
+    dynamics: MicDynamics,
+    /// Reused buffer for the frame being shaped, so packing a frame does not allocate one.
+    scratch: Vec<f32>,
 }
 
 impl Converter {
@@ -154,6 +255,8 @@ impl Converter {
             pending: Vec::new(),
             canceller: None,
             raw: Vec::with_capacity(2 * echo::CHUNK),
+            dynamics: MicDynamics::new(),
+            scratch: Vec::with_capacity(FRAME_SAMPLES),
         }
     }
 
@@ -188,9 +291,12 @@ impl Converter {
             None => self.pending.extend_from_slice(&at_rate),
         }
         while self.pending.len() >= FRAME_SAMPLES {
+            self.scratch.clear();
+            self.scratch.extend(self.pending.drain(..FRAME_SAMPLES));
+            self.dynamics.process(&mut self.scratch);
             out.push(
-                self.pending
-                    .drain(..FRAME_SAMPLES)
+                self.scratch
+                    .iter()
                     .map(|sample| (sample.clamp(-1.0, 1.0) * f32::from(i16::MAX)) as i16)
                     .collect(),
             );
