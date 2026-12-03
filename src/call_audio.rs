@@ -27,8 +27,10 @@ use rodio::buffer::SamplesBuffer;
 pub mod chain;
 pub mod dump;
 pub mod echo;
+pub mod eq;
 
 pub use echo::FarEnd;
+pub use eq::CONTROL as EQ_CONTROL;
 
 /// The engine's audio clock: 16 kHz mono.
 pub const RATE: u32 = 16_000;
@@ -295,6 +297,8 @@ struct Converter {
     raw: Vec<f32>,
     /// Noise gate + automatic gain control applied to each frame after the canceller.
     dynamics: MicDynamics,
+    /// Three-band tone control + high-pass, applied after the dynamics.
+    eq: eq::Eq,
     /// Reused buffer for the frame being shaped, so packing a frame does not allocate one.
     scratch: Vec<f32>,
 }
@@ -307,6 +311,7 @@ impl Converter {
             canceller: None,
             raw: Vec::with_capacity(2 * echo::CHUNK),
             dynamics: MicDynamics::new(),
+            eq: eq::Eq::new(),
             scratch: Vec::with_capacity(FRAME_SAMPLES),
         }
     }
@@ -345,6 +350,7 @@ impl Converter {
             self.scratch.clear();
             self.scratch.extend(self.pending.drain(..FRAME_SAMPLES));
             self.dynamics.process(&mut self.scratch);
+            self.eq.process(&mut self.scratch, &eq::CONTROL);
             out.push(
                 self.scratch
                     .iter()
