@@ -54,6 +54,14 @@ pub const SPEAKER_QUEUE: usize = 5;
 /// the peer is silent for the rest of the call. Half a second is far above anything a healthy sink
 /// needs for 60 ms of audio and far below the point where waiting has any value.
 const STALLED: Duration = Duration::from_millis(500);
+/// How long the speaker writer waits for the next frame before re-checking the sink.
+///
+/// The writer used to block in `recv_blocking` until a frame arrived, so a sink that had
+/// queued audio but stopped draining was only noticed when the engine next sent a frame — and
+/// an engine that had gone quiet left a dead sink undetected for the rest of the call, the
+/// audio queued behind it never playing. Waking on this cadence lets the stall clock run on
+/// its own; it is well under the [`STALLED`] window so a real stall is still caught on time.
+const SINK_RECV_TIMEOUT: Duration = Duration::from_millis(200);
 /// How long a stream that has not played a single sample is given to start playing one.
 ///
 /// A sink that has never moved is not a sink that stopped: a suspended device, a Bluetooth headset
@@ -146,24 +154,61 @@ fn mono(interleaved: &[f32], channels: u16) -> Vec<f32> {
         .collect()
 }
 
+/// A sliding box average of `width` samples, same length, edges truncated.
+///
+/// A cheap low-pass: averaging `width` neighbours attenuates the high frequencies that a
+/// decimating resample would otherwise fold back as aliasing. `width` is the decimation factor
+/// (small — 2 or 3 for the 48/44.1 kHz to 16 kHz the call uses), so the O(n·width) cost is
+/// negligible and the passband droop over speech is tiny.
+fn box_average(input: &[f32], width: usize) -> Vec<f32> {
+    let n = input.len();
+    if width <= 1 || n == 0 {
+        return input.to_vec();
+    }
+    let half = (width - 1) / 2;
+    (0..n)
+        .map(|i| {
+            let lo = i.saturating_sub(half);
+            let hi = (lo + width).min(n);
+            let mut acc = 0.0f32;
+            for k in lo..hi {
+                acc += input[k];
+            }
+            acc / (hi - lo) as f32
+        })
+        .collect()
+}
+
 /// Resamples one channel of `f32` between two rates by linear interpolation, keeping pitch.
 ///
 /// The engine's rate and a device's rate are rarely the same (16 kHz against 44.1 or 48 kHz), and
-/// handing either side the other's samples would play the peer's voice at the wrong speed. Linear
-/// interpolation is enough for speech and adds no dependency beyond the ones already linked.
+/// handing either side the other's samples would play the peer's voice at the wrong speed.
+///
+/// Downsampling low-passes first: picking points out of a 48 kHz stream at 16 kHz without
+/// filtering lets everything above the new 8 kHz Nyquist fold back as aliasing, which is heard as
+/// a gritty, noisy voice. A box average over the decimation factor removes most of it before the
+/// interpolation decimates. Upsampling needs no filter — interpolation already fills the band.
 pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
     if from == to || input.is_empty() || from == 0 || to == 0 {
         return input.to_vec();
     }
+    let filtered;
+    let src: &[f32] = if from > to {
+        let width = ((from + to - 1) / to).max(2) as usize;
+        filtered = box_average(input, width);
+        &filtered
+    } else {
+        input
+    };
     let step = f64::from(from) / f64::from(to);
-    let out_len = ((input.len() as f64) / step).floor() as usize;
+    let out_len = ((src.len() as f64) / step).floor() as usize;
     (0..out_len)
         .map(|index| {
             let at = index as f64 * step;
             let first = at as usize;
             let fraction = (at - first as f64) as f32;
-            let a = input[first];
-            let b = input.get(first + 1).copied().unwrap_or(a);
+            let a = src[first];
+            let b = src.get(first + 1).copied().unwrap_or(a);
             a + (b - a) * fraction
         })
         .collect()
@@ -1344,22 +1389,30 @@ fn write_speaker(
     let mut last_position = Duration::ZERO;
     let mut quiet_since: Option<Instant> = None;
     while !stop.load(Ordering::Relaxed) {
-        let frame = match frames.recv_blocking() {
-            Ok(frame) => frame,
+        // Wait for a frame, but wake on a cadence even when none comes: a sink with queued audio
+        // that stopped draining must be noticed whether or not the engine is still sending.
+        let frame = match frames.recv_timeout(SINK_RECV_TIMEOUT) {
+            Ok(frame) => Some(frame),
             // The pump dropped its end: the call is over, or the device is being changed.
-            Err(_) => return,
+            Err(async_channel::RecvTimeoutError::Disconnected) => return,
+            // No frame this round; fall through and re-check the sink's stall clock.
+            Err(async_channel::RecvTimeoutError::Timeout) => None,
         };
         if stop.load(Ordering::Relaxed) {
             return;
         }
-        sink.append(sink.layout().convert(&frame));
-        accepted.store(true, Ordering::Relaxed);
-        if sink.failed() {
-            // Reopened the way a stalled stream is.
-            log::warn!("[CALL] the speaker stream keeps failing; reopening it");
-            stalled.store(true, Ordering::Relaxed);
-            return;
+        if let Some(frame) = frame {
+            sink.append(sink.layout().convert(&frame));
+            accepted.store(true, Ordering::Relaxed);
+            if sink.failed() {
+                // Reopened the way a stalled stream is.
+                log::warn!("[CALL] the speaker stream keeps failing; reopening it");
+                stalled.store(true, Ordering::Relaxed);
+                return;
+            }
         }
+        // Evaluated whether or not a frame arrived: queued audio that is not draining is a stall
+        // even when the engine has gone quiet, which the old blocking read could never see.
         let position = sink.position();
         if position > last_position {
             // The stream is playing, so from here anything that stops it is a stall rather than a

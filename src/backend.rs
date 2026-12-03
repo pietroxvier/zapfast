@@ -1813,8 +1813,13 @@ impl Backend {
     pub fn spawn(dirs: AccountDirs, waker: Waker) -> Self {
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = std::sync::mpsc::channel();
+        // Four workers, not two: the call's audio pumps and the engine's consumption of the
+        // microphone/speaker channels all run on this runtime alongside every other worker task.
+        // With two, a burst of worker load starved the engine's playout drain, the speaker queue
+        // filled and the engine trimmed peer audio (`audio_sink_dropped`/`playout_trimmed_samples`
+        // climbing) — heard as the call breaking up. Four leaves headroom for the audio path.
         let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(4)
             .thread_name("zapfast-runtime")
             .enable_all()
             .build()

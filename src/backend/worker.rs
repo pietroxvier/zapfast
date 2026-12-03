@@ -1029,6 +1029,7 @@ pub async fn run(
         client: None,
         handle: None,
         call: None,
+        call_reconciles: 0,
         phone_only_calls: Vec::new(),
         call_devices: crate::calls::DeviceList::default(),
         wa_sender,
@@ -1741,6 +1742,11 @@ struct Worker {
     /// Serial forward in flight. The next send waits for the running one.
     forward_queue: Option<ForwardQueue<ForwardJob>>,
     call: Option<calls::CallRuntime>,
+    /// Heartbeats since the last full device rediscovery while a call is live. Discovery opens
+    /// every audio device and asks every camera to name itself, which contends with the live
+    /// call's own devices and was heard as the call breaking up; it is throttled to run only
+    /// every [`DEVICE_REDISCOVER_TICKS`] heartbeats instead of every one.
+    call_reconciles: u32,
     /// Group calls ringing on the phone that this device does not join while group calls are off
     /// (`calls::GROUP_CALLS_ENABLED`): kept only so each is filed in its group as it ends, as a
     /// call that rang here and was answered elsewhere or missed is. Oldest first, a few at most.

@@ -15,6 +15,13 @@ use crate::calls::{self, Call, CallUpdate, VideoTick};
 use whatsapp_rust::types::call::IncomingCall;
 use whatsapp_rust::voip::{CallEvent, KeyframeUrgency};
 
+/// How many live-call heartbeats between full device rediscoveries. Each heartbeat is
+/// [`link_watch::CHECK_INTERVAL`] (5 s), so this sweeps every ~30 s instead of every 5 s: opening
+/// every audio device on every heartbeat contends with the call's own devices and starves the audio
+/// path. The pumps self-fallback to the default on a lost device within a heartbeat or two, so a
+/// device that vanishes mid-sweep is still handled.
+const DEVICE_REDISCOVER_TICKS: u32 = 6;
+
 /// The call this worker owns: its state, and the channels the tasks around it feed.
 ///
 /// Dropped the moment the call reaches a terminal phase, which is what releases the media tasks,
@@ -952,24 +959,38 @@ impl Worker {
         }
         // Discovery opens every audio device and asks every camera to name itself, so it runs on a
         // blocking thread rather than on the worker's async loop: a slow device must not hold up
-        // message handling or the call's own events.
-        let devices = discover_devices().await;
-        // Read before the fresh list replaces it: a device that just went away is still named in
-        // here by the description the user saw.
-        let known = self.call_devices.clone();
-        if devices != known {
-            self.call_devices = devices.clone();
-            self.emit(Event::CallDevices(Box::new(devices.clone())));
+        // message handling or the call's own events. It is also throttled while a call is live:
+        // opening every device every heartbeat contends with the call's own devices and starves the
+        // audio path (heard as the call breaking up), so the full sweep runs only every
+        // [`DEVICE_REDISCOVER_TICKS`] heartbeats. The pumps still self-fallback to the default on a
+        // lost device within a heartbeat or two, so a device that vanishes mid-sweep is not left
+        // unhandled while the sweep waits. The camera check and the UI-state sync below still run
+        // every heartbeat — only the device sweep is throttled.
+        self.call_reconciles = self.call_reconciles.saturating_add(1);
+        let rediscover = self.call_reconciles % DEVICE_REDISCOVER_TICKS == 0;
+        if rediscover {
+            self.call_reconciles = 0;
         }
         let mut lost = Vec::new();
-        if let Some(runtime) = self.call.as_mut() {
-            lost.extend(runtime.call.take_stream_fallbacks());
-            lost.extend(runtime.call.verify_devices(&devices).await);
-            if runtime.call.camera_stalled()
-                && let Err(error) = runtime.call.set_camera(false).await
-            {
-                log::warn!("[CALL] the peer was not told the camera stopped: {error}");
+        // The device list the user was last shown, read before a fresh sweep replaces it: a device
+        // that just went away is still named here by the description they saw.
+        let known = self.call_devices.clone();
+        if rediscover {
+            let devices = discover_devices().await;
+            if devices != known {
+                self.call_devices = devices.clone();
+                self.emit(Event::CallDevices(Box::new(devices.clone())));
             }
+            if let Some(runtime) = self.call.as_mut() {
+                lost.extend(runtime.call.take_stream_fallbacks());
+                lost.extend(runtime.call.verify_devices(&devices).await);
+            }
+        }
+        if let Some(runtime) = self.call.as_mut()
+            && runtime.call.camera_stalled()
+            && let Err(error) = runtime.call.set_camera(false).await
+        {
+            log::warn!("[CALL] the peer was not told the camera stopped: {error}");
         }
         if !lost.is_empty() {
             // Worded by the call screen, which knows the reader's language; the log says it plainly.
