@@ -1394,13 +1394,14 @@ fn write_speaker(
         // that stopped draining must be noticed whether or not the engine is still sending.
         let frame = match frames.try_recv() {
             Ok(frame) => Some(frame),
-            // The pump dropped its end: the call is over, or the device is being changed.
-            Err(async_channel::TryRecvError::Disconnected) => return,
             // Nothing queued this round; wait briefly and re-check the sink's stall clock.
             Err(async_channel::TryRecvError::Empty) => {
                 std::thread::sleep(SINK_POLL);
                 None
             }
+            // The pump dropped its end (call over, or the device is being changed): any other
+            // receive error is terminal, whatever the channel calls it.
+            Err(_) => return,
         };
         if stop.load(Ordering::Relaxed) {
             return;
