@@ -54,14 +54,15 @@ pub const SPEAKER_QUEUE: usize = 5;
 /// the peer is silent for the rest of the call. Half a second is far above anything a healthy sink
 /// needs for 60 ms of audio and far below the point where waiting has any value.
 const STALLED: Duration = Duration::from_millis(500);
-/// How long the speaker writer waits for the next frame before re-checking the sink.
+/// How long the speaker writer waits when no frame is queued before re-checking the sink.
 ///
 /// The writer used to block in `recv_blocking` until a frame arrived, so a sink that had
 /// queued audio but stopped draining was only noticed when the engine next sent a frame — and
 /// an engine that had gone quiet left a dead sink undetected for the rest of the call, the
-/// audio queued behind it never playing. Waking on this cadence lets the stall clock run on
-/// its own; it is well under the [`STALLED`] window so a real stall is still caught on time.
-const SINK_RECV_TIMEOUT: Duration = Duration::from_millis(200);
+/// audio queued behind it never playing. Polling on this cadence lets the stall clock run on
+/// its own; it is well under the [`STALLED`] window so a real stall is still caught on time,
+/// and a frame that arrives after an idle gap waits at most this long.
+const SINK_POLL: Duration = Duration::from_millis(20);
 /// How long a stream that has not played a single sample is given to start playing one.
 ///
 /// A sink that has never moved is not a sink that stopped: a suspended device, a Bluetooth headset
@@ -1391,12 +1392,15 @@ fn write_speaker(
     while !stop.load(Ordering::Relaxed) {
         // Wait for a frame, but wake on a cadence even when none comes: a sink with queued audio
         // that stopped draining must be noticed whether or not the engine is still sending.
-        let frame = match frames.recv_timeout(SINK_RECV_TIMEOUT) {
+        let frame = match frames.try_recv() {
             Ok(frame) => Some(frame),
             // The pump dropped its end: the call is over, or the device is being changed.
-            Err(async_channel::RecvTimeoutError::Disconnected) => return,
-            // No frame this round; fall through and re-check the sink's stall clock.
-            Err(async_channel::RecvTimeoutError::Timeout) => None,
+            Err(async_channel::TryRecvError::Disconnected) => return,
+            // Nothing queued this round; wait briefly and re-check the sink's stall clock.
+            Err(async_channel::TryRecvError::Empty) => {
+                std::thread::sleep(SINK_POLL);
+                None
+            }
         };
         if stop.load(Ordering::Relaxed) {
             return;
