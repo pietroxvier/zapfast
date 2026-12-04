@@ -970,6 +970,7 @@ fastframe_icons::icons! {
         Settings => lucide "settings",
         Shield => "shield",
         ShieldOff => "shield-off",
+        SlidersHorizontal => lucide "sliders-horizontal",
         Smartphone => lucide "smartphone",
         Smile => "smile",
         SquarePen => lucide "square-pen",

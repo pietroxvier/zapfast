@@ -4045,3 +4045,53 @@ msgstr "afgespeeld"
 #: src/a11y.rs:362
 msgid "not sent"
 msgstr "niet verzonden"
+
+#. Equalizer panel (call microphone tone control).
+#: src/ui/call.rs
+msgid "Equalizer"
+msgstr "Equalizer"
+
+#: src/ui/call.rs
+msgid "Hide"
+msgstr "Verbergen"
+
+#: src/ui/call.rs
+msgid "Bypass"
+msgstr "Overslaan"
+
+#: src/ui/call.rs
+msgid "Cut lows"
+msgstr "Lage tonen snijden"
+
+#: src/ui/call.rs
+msgid "Flat"
+msgstr "Vlak"
+
+#: src/ui/call.rs
+msgid "Voice"
+msgstr "Stem"
+
+#: src/ui/call.rs
+msgid "Bass+"
+msgstr "Bas+"
+
+#: src/ui/call.rs
+msgid "Clarity"
+msgstr "Helderheid"
+
+#: src/ui/call.rs
+msgid "Noise cut"
+msgstr "Ruisonderdrukking"
+
+#: src/ui/call.rs
+msgid "Low"
+msgstr "Laag"
+
+#: src/ui/call.rs
+msgid "Mid"
+msgstr "Midden"
+
+#: src/ui/call.rs
+msgid "High"
+msgstr "Hoog"
+

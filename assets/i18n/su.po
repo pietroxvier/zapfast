@@ -3756,3 +3756,53 @@ msgstr "diputer"
 #: src/a11y.rs:362
 msgid "not sent"
 msgstr "teu kakirim"
+
+#. Equalizer panel (call microphone tone control).
+#: src/ui/call.rs
+msgid "Equalizer"
+msgstr "Équaliser"
+
+#: src/ui/call.rs
+msgid "Hide"
+msgstr "Sumputkeun"
+
+#: src/ui/call.rs
+msgid "Bypass"
+msgstr "Langkungkeun"
+
+#: src/ui/call.rs
+msgid "Cut lows"
+msgstr "Potong handap"
+
+#: src/ui/call.rs
+msgid "Flat"
+msgstr "Datar"
+
+#: src/ui/call.rs
+msgid "Voice"
+msgstr "Sora"
+
+#: src/ui/call.rs
+msgid "Bass+"
+msgstr "Bas+"
+
+#: src/ui/call.rs
+msgid "Clarity"
+msgstr "Kajelasan"
+
+#: src/ui/call.rs
+msgid "Noise cut"
+msgstr "Ngurah bising"
+
+#: src/ui/call.rs
+msgid "Low"
+msgstr "Handap"
+
+#: src/ui/call.rs
+msgid "Mid"
+msgstr "Nengah"
+
+#: src/ui/call.rs
+msgid "High"
+msgstr "Luhur"
+

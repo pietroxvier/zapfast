@@ -22,7 +22,9 @@ const HP_Q: f32 = 0.707;
 
 /// The presets, as per-band gain in dB, in the UI's order: flat, voice, bass, clarity, noise.
 pub const PRESETS: [&str; 5] = ["flat", "voice", "bass", "clarity", "noise"];
-const PRESET_GAINS: [[f32; 3]; 5] = [
+/// Per-band gains (dB) for each preset, in [`PRESETS`] order. Public so the UI can mark the
+/// preset whose curve the faders currently match.
+pub const PRESET_GAINS: [[f32; 3]; 5] = [
     [0.0, 0.0, 0.0],   // flat
     [-2.0, 3.0, 2.0],  // voice
     [4.0, 0.0, -1.0],  // bass

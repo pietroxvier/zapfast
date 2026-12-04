@@ -4262,3 +4262,53 @@ msgstr "listopada"
 msgctxt "month in a date"
 msgid "December"
 msgstr "grudnia"
+
+#. Equalizer panel (call microphone tone control).
+#: src/ui/call.rs
+msgid "Equalizer"
+msgstr "Korektor"
+
+#: src/ui/call.rs
+msgid "Hide"
+msgstr "Ukryj"
+
+#: src/ui/call.rs
+msgid "Bypass"
+msgstr "Pomiń"
+
+#: src/ui/call.rs
+msgid "Cut lows"
+msgstr "Odetnij basy"
+
+#: src/ui/call.rs
+msgid "Flat"
+msgstr "Płaski"
+
+#: src/ui/call.rs
+msgid "Voice"
+msgstr "Głos"
+
+#: src/ui/call.rs
+msgid "Bass+"
+msgstr "Bas+"
+
+#: src/ui/call.rs
+msgid "Clarity"
+msgstr "Jasność"
+
+#: src/ui/call.rs
+msgid "Noise cut"
+msgstr "Tłumienie szumu"
+
+#: src/ui/call.rs
+msgid "Low"
+msgstr "Niskie"
+
+#: src/ui/call.rs
+msgid "Mid"
+msgstr "Średnie"
+
+#: src/ui/call.rs
+msgid "High"
+msgstr "Wysokie"
+

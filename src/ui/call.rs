@@ -280,6 +280,12 @@ fn live(
             devices(ui, app, call, palette)
         });
     }
+    if app.call_eq_open && call.phase.is_live() {
+        let above = area.with_max_y(controls_row.top() - 20.0);
+        bottom_row(ui, above, EQ_PANEL_HEIGHT, |ui| {
+            equalizer(ui, app, palette)
+        });
+    }
 }
 
 /// Stepping back to the chat and full screen, along the top: neither ends
@@ -509,7 +515,7 @@ fn controls(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palet
     // library refuses to turn a group's voice call into one, so no button
     // offers it.
     let camera = call.group.is_none() || call.video;
-    let buttons = if camera { 4.0 } else { 3.0 };
+    let buttons = if camera { 5.0 } else { 4.0 };
     {
         ui.spacing_mut().item_spacing.x = CONTROL_GAP;
         let width = buttons * CONTROL + (buttons - 1.0) * CONTROL_GAP;
@@ -572,6 +578,25 @@ fn controls(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palet
         };
         if control(ui, Icon::Volume2, fill, tint, &tip, live).clicked() {
             app.call_devices_open = !open;
+            if app.call_devices_open {
+                app.call_eq_open = false;
+            }
+        }
+
+        // The equalizer: opens its panel and closes the device pickers, so only
+        // one panel sits above the controls at a time.
+        let eq_open = app.call_eq_open;
+        let tip = gettext(locale, "Equalizer");
+        let (fill, tint) = if eq_open {
+            (palette.text, palette.window)
+        } else {
+            (palette.surface_active, palette.text)
+        };
+        if control(ui, Icon::SlidersHorizontal, fill, tint, &tip, live).clicked() {
+            app.call_eq_open = !eq_open;
+            if app.call_eq_open {
+                app.call_devices_open = false;
+            }
         }
 
         let tip = gettext(locale, "Hang up");
@@ -659,6 +684,125 @@ fn devices(ui: &mut egui::Ui, app: &mut App, call: &CallUpdate, palette: &Palett
 /// The width of one device picker, and the height of the row they make.
 const PICKER: f32 = 200.0;
 const PICKER_HEIGHT: f32 = 60.0;
+
+/// The equalizer panel's size, and the English source strings the presets and bands are
+/// translated from (the .po catalogues carry the rest).
+const EQ_PANEL_W: f32 = 360.0;
+const EQ_PANEL_HEIGHT: f32 = 172.0;
+const EQ_PRESET_EN: [&str; 5] = ["Flat", "Voice", "Bass+", "Clarity", "Noise cut"];
+const EQ_BAND_EN: [&str; 3] = ["Low", "Mid", "High"];
+
+/// The equalizer: a high-pass and a three-band tone control over the microphone.
+///
+/// Writes straight to the process-wide [`crate::call_audio::EQ_CONTROL`] the audio thread reads,
+/// so there is no Action and no per-call plumbing: the app places one call at a time.
+fn equalizer(ui: &mut egui::Ui, app: &mut App, palette: &Palette) {
+    use crate::call_audio::eq::PRESET_GAINS;
+    use crate::call_audio::EQ_CONTROL;
+    let locale = app.locale;
+
+    let avail = ui.available_width();
+    ui.add_space(((avail - EQ_PANEL_W) / 2.0).max(0.0));
+    let (panel, _) =
+        ui.allocate_exact_size(vec2(EQ_PANEL_W, EQ_PANEL_HEIGHT), egui::Sense::hover());
+    ui.painter()
+        .rect_filled(panel, CornerRadius::same(16), palette.surface);
+    ui.painter()
+        .rect_stroke(panel, CornerRadius::same(16), egui::Stroke::new(1.0, palette.outline));
+
+    let inner = Rect::from_min_max(
+        panel.min + vec2(14.0, 10.0),
+        panel.max - vec2(14.0, 10.0),
+    );
+    ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+        // Title, with Reset and Hide on the right.
+        ui.horizontal(|ui| {
+            theme::text(
+                ui,
+                gettext(locale, "Equalizer"),
+                theme::semibold(13.0),
+                palette.text,
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.small_button(gettext(locale, "Hide")).clicked() {
+                    app.call_eq_open = false;
+                }
+                if ui.small_button(gettext(locale, "Reset")).clicked() {
+                    EQ_CONTROL.set_preset(0);
+                    EQ_CONTROL.set_highpass(false);
+                }
+            });
+        });
+        ui.add_space(5.0);
+
+        // Bypass and Cut lows.
+        ui.horizontal(|ui| {
+            let mut bypass = EQ_CONTROL.bypass();
+            if ui
+                .selectable_label(bypass, gettext(locale, "Bypass"))
+                .clicked()
+            {
+                bypass = !bypass;
+                EQ_CONTROL.set_bypass(bypass);
+            }
+            ui.add_space(8.0);
+            let mut hp = EQ_CONTROL.highpass();
+            if ui
+                .selectable_label(hp, gettext(locale, "Cut lows"))
+                .clicked()
+            {
+                hp = !hp;
+                EQ_CONTROL.set_highpass(hp);
+            }
+        });
+        ui.add_space(5.0);
+
+        // Presets: the one whose curve the faders match is marked.
+        let gains = EQ_CONTROL.gains_db();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for (i, _) in EQ_PRESET_EN.iter().enumerate() {
+                let active = (0..3).all(|k| (gains[k] - PRESET_GAINS[i][k]).abs() < 0.05);
+                if ui
+                    .selectable_label(active, gettext(locale, EQ_PRESET_EN[i]))
+                    .clicked()
+                {
+                    EQ_CONTROL.set_preset(i);
+                }
+            }
+        });
+        ui.add_space(4.0);
+
+        // Bands: three vertical faders.
+        let mut g = EQ_CONTROL.gains_db();
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 22.0;
+            for k in 0..3 {
+                ui.vertical(|ui| {
+                    let before = g[k];
+                    ui.add(
+                        egui::Slider::new(&mut g[k], -12.0..=12.0)
+                            .vertical()
+                            .show_value(false),
+                    );
+                    if g[k] != before {
+                        changed = true;
+                    }
+                    theme::text(
+                        ui,
+                        gettext(locale, EQ_BAND_EN[k]),
+                        theme::medium(11.0),
+                        palette.secondary,
+                    );
+                });
+            }
+        });
+        if changed {
+            EQ_CONTROL.set_gains(g[0], g[1], g[2]);
+        }
+    });
+}
 
 /// One device picker: its title with an icon, and what the machine has.
 struct Picker<'a> {

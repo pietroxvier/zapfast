@@ -4123,3 +4123,53 @@ msgstr "Intro envía"
 
 #~ msgid "Next pinned message"
 #~ msgstr "Siguiente mensaje fijado"
+
+#. Equalizer panel (call microphone tone control).
+#: src/ui/call.rs
+msgid "Equalizer"
+msgstr "Ecualizador"
+
+#: src/ui/call.rs
+msgid "Hide"
+msgstr "Ocultar"
+
+#: src/ui/call.rs
+msgid "Bypass"
+msgstr "Omitir"
+
+#: src/ui/call.rs
+msgid "Cut lows"
+msgstr "Cortar graves"
+
+#: src/ui/call.rs
+msgid "Flat"
+msgstr "Plano"
+
+#: src/ui/call.rs
+msgid "Voice"
+msgstr "Voz"
+
+#: src/ui/call.rs
+msgid "Bass+"
+msgstr "Graves+"
+
+#: src/ui/call.rs
+msgid "Clarity"
+msgstr "Claridad"
+
+#: src/ui/call.rs
+msgid "Noise cut"
+msgstr "Corta-ruido"
+
+#: src/ui/call.rs
+msgid "Low"
+msgstr "Bajo"
+
+#: src/ui/call.rs
+msgid "Mid"
+msgstr "Medio"
+
+#: src/ui/call.rs
+msgid "High"
+msgstr "Alto"
+

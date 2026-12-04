@@ -100,6 +100,7 @@ const RELINK_GRACE: Duration = Duration::from_millis(3_000);
 /// moving and nothing on screen to explain it, so the pump stops trusting the name it was given and
 /// says so.
 const UNPLAYED_RESTARTS_BEFORE_DEFAULT: usize = 3;
+const STALLS_BEFORE_FALLBACK: usize = 3;
 /// How long a pump waits before reopening a device that would not open.
 const RETRY: Duration = Duration::from_millis(500);
 /// How long a reader waits for the microphone's next sample.
@@ -617,7 +618,7 @@ enum Sink {
     Fake(fake::Speaker),
 }
 
-fn open_sink(device: Option<&str>, far_end: &FarEnd) -> Result<Sink, String> {
+fn open_sink(device: Option<&str>, far_end: &FarEnd, call: bool) -> Result<Sink, String> {
     #[cfg(test)]
     if let Some(speaker) = fake::open_speaker(device) {
         return Ok(Sink::Fake(speaker));
@@ -636,7 +637,11 @@ fn open_sink(device: Option<&str>, far_end: &FarEnd) -> Result<Sink, String> {
         None => fastframe_audio::Device::Default,
     };
     let tap: Box<dyn crate::audio::Monitor> = Box::new(far_end.tap());
-    let output = crate::audio::MixOutput::open(target, None, true, Some(tap))
+    // `call` asks the device for the system's communications role, which ducks other sound and, on
+    // some Bluetooth stacks, routes to a hands-free profile that can wedge the sink. The pump falls
+    // back to `false` (the plain multimedia role) after a stall, so a device that cannot hold the
+    // communications stream still plays.
+    let output = crate::audio::MixOutput::open(target, None, call, Some(tap))
         .map_err(|error| format!("the speaker could not be opened: {error}"))?;
     far_end.played_through(output.clock());
     Ok(Sink::real(output))
@@ -1184,8 +1189,10 @@ async fn play_pump(
     // Restarts in a row that never played a sample. Reset by any stream that plays one, so this
     // counts a device that is not there rather than a busy one.
     let mut unplayed = 0_usize;
+    // Whether we have fallen back from communications to multimedia mode.
+    let mut fell_back = false;
     loop {
-        let writer = match SpkWriter::start(target.as_deref(), Arc::clone(&relink), &far_end) {
+        let writer = match SpkWriter::start(target.as_deref(), Arc::clone(&relink), &far_end, !fell_back) {
             Ok(writer) => {
                 opens.fetch_add(1, Ordering::Relaxed);
                 writer
@@ -1255,6 +1262,20 @@ async fn play_pump(
                 // that never started: counted, because that is the difference between a call whose
                 // audio went quiet on its own and one that never had any.
                 stalls.fetch_add(1, Ordering::Relaxed);
+                
+                // If we've had multiple stalls on the communications stream, fall back to multimedia.
+                if !fell_back && stalls.load(Ordering::Relaxed) >= STALLS_BEFORE_FALLBACK {
+                    log::warn!(
+                        "[CALL] speaker has stalled {} times on the communications stream; falling back to the multimedia role",
+                        stalls.load(Ordering::Relaxed)
+                    );
+                    fell_back = true;
+                    // Drop what is queued (already older than the restart) and reopen in multimedia
+                    // mode, which is what a Bluetooth stack that cannot hold a communications stream
+                    // needs to keep playing.
+                    while rx.try_recv().is_ok() {}
+                    continue;
+                }
             } else {
                 unplayed += 1;
                 log::warn!(
@@ -1313,6 +1334,7 @@ impl SpkWriter {
         device: Option<&str>,
         relink: Arc<Mutex<Option<Instant>>>,
         far_end: &FarEnd,
+        call: bool,
     ) -> Result<Self, String> {
         let (tx, rx) = async_channel::bounded::<Vec<i16>>(SPEAKER_QUEUE);
         let stop = Arc::new(AtomicBool::new(false));
@@ -1342,6 +1364,7 @@ impl SpkWriter {
                         &relink,
                         &ready,
                         &far_end,
+                        call,
                     )
                 })
                 .map_err(|error| format!("the speaker thread could not start: {error}"))?
@@ -1401,13 +1424,14 @@ fn write_speaker(
     relink: &Mutex<Option<Instant>>,
     ready: &std::sync::mpsc::Sender<Result<(), String>>,
     far_end: &FarEnd,
+    call: bool,
 ) {
     let SpeakerFlags {
         accepted,
         stalled,
         played,
     } = flags;
-    let mut sink = match open_sink(device, far_end) {
+    let mut sink = match open_sink(device, far_end, call) {
         Ok(sink) => {
             let _ = ready.send(Ok(()));
             sink
