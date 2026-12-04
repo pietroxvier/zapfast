@@ -20754,6 +20754,7 @@ mod receipt_tests {
             call: None,
             phone_only_calls: Vec::new(),
             call_devices: crate::calls::DeviceList::default(),
+            call_reconciles: 0,
             wa_sender,
             me_pn: Some(ME.to_owned()),
             me_lid: None,
