@@ -707,8 +707,12 @@ fn equalizer(ui: &mut egui::Ui, app: &mut App, palette: &Palette) {
         ui.allocate_exact_size(vec2(EQ_PANEL_W, EQ_PANEL_HEIGHT), egui::Sense::hover());
     ui.painter()
         .rect_filled(panel, CornerRadius::same(16), palette.surface);
-    ui.painter()
-        .rect_stroke(panel, CornerRadius::same(16), egui::Stroke::new(1.0, palette.outline));
+    ui.painter().rect_stroke(
+        panel,
+        CornerRadius::same(16),
+        egui::Stroke::new(1.0, palette.outline),
+        egui::StrokeKind::Inside,
+    );
 
     let inner = Rect::from_min_max(
         panel.min + vec2(14.0, 10.0),
